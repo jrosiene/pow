@@ -29,6 +29,19 @@ systemctl --user start pow-refresh.service   # run now
 journalctl --user -u pow-refresh -n 50        # logs
 ```
 
+## Traffic / leave-by times
+
+Drive-time predictions come from the TomTom Routing API (typical traffic for each weekday and
+departure time, from downtown Seattle). The free key lives outside the repo:
+
+```bash
+mkdir -p ~/.config/pow && (umask 077; echo YOUR_KEY > ~/.config/pow/tomtom.key)
+```
+
+Without a key the collector skips TomTom and the page falls back to static drive times.
+Each refresh makes ~800 routing requests (free tier: 2,500/day) and takes ~7 minutes.
+Mountain pass conditions and restrictions come from WSDOT's public real-time service.
+
 ## Local preview
 
 ```bash

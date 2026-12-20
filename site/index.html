@@ -93,6 +93,19 @@ ul.why{margin:0;padding-left:18px;font-size:14.5px}ul.why li{margin:2px 0}
 .tags{display:flex;flex-wrap:wrap;gap:6px;font-size:12.5px}
 .tags span{border:1px solid var(--line);border-radius:999px;padding:2px 9px}
 .note{font-size:13.5px;color:var(--mute)}
+.plan{border:1px solid var(--line);border-radius:10px;padding:2px 12px}
+.plan[open]{padding-bottom:12px}
+.plan summary{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline;padding:8px 0;min-height:40px}
+.plan summary b{font:800 20px Archivo;font-stretch:85%}
+.plan summary .note{font-weight:400}
+.deps{display:flex;flex-direction:column;gap:4px;margin:6px 0 10px}
+.dep{display:grid;grid-template-columns:5em 1fr auto;gap:8px;align-items:center;font-size:13px;white-space:nowrap}
+.dep .dbar{display:block;background:var(--bg);border-radius:4px;height:14px;overflow:hidden}
+.dep .dbar i{display:block;height:100%;background:var(--pow)}
+.dep.late .dbar i{background:#c9a24a}.dep.late{color:var(--mute)}
+.dep.on{font-weight:700}.dep.on .dbar{outline:2px solid var(--powd)}
+.pass{font-size:13.5px;margin-top:6px}.pass b{font-weight:600}
+.pass .rx{color:light-dark(#8a4b00,#ffc27a)}
 details summary{cursor:pointer;font-weight:600;min-height:32px}
 table{border-collapse:collapse;width:100%;font-size:14px;background:var(--card)}
 th,td{border-bottom:1px solid var(--line);padding:7px 9px;text-align:left;vertical-align:top}
@@ -175,10 +188,12 @@ footer h3{color:var(--ink);font-size:20px;margin:0 0 8px}
       <a href="https://avalanche.ca/">Avalanche Canada</a>
       <a href="https://www.onthesnow.com/washington/skireport">OnTheSnow resort reports</a>
       <a href="https://www.summitatsnoqualmie.com/mountain-report">Summit at Snoqualmie mountain report</a>
+      <a href="https://wsdot.com/travel/real-time/mountainpasses">WSDOT mountain passes</a>
+      <a href="https://developer.tomtom.com/routing-api/documentation">TomTom traffic predictions</a>
       <a href="https://open-meteo.com/">Open-Meteo model forecast</a>
       <a href="https://www.nrcs.usda.gov/wps/portal/wcc/home/">NRCS SNOTEL</a>
     </div>
-    <p>Data is a snapshot collected by <code>refresh.py</code>; the time is at the top of the page. Resort score = new snow before first chair ×3 + 3-day storm total ×0.7 + snow during the day ×1.5, then scaled down for warm/heavy snow, rain and lift-closing wind. Tour score uses the same pow math at tour elevation, times SNOTEL-based coverage, times an avalanche screen (danger rating against the tour's terrain class, a simplified version of the Avaluator / ATES approach). Tour stats, terrain classes and drive times are approximate; check a guidebook and a current map.</p>
+    <p>Data is a snapshot collected by <code>refresh.py</code>; the time is at the top of the page. Resort score = new snow before first chair ×3 + 3-day storm total ×0.7 + snow during the day ×1.5, then scaled down for warm/heavy snow, rain and lift-closing wind. Tour score uses the same pow math at tour elevation, times SNOTEL-based coverage, times an avalanche screen (danger rating against the tour's terrain class, a simplified version of the Avaluator / ATES approach). Leave-by times: target arrival is first chair minus a lift-line buffer (30 min, more on weekends, holidays and powder days) or first light for tours, and the drive comes from TomTom's typical-traffic prediction for that weekday and departure time from downtown Seattle. Tour stats, terrain classes and drive times are approximate; check a guidebook and a current map.</p>
     <p id="status"></p>
   </div>
 </footer>
@@ -382,6 +397,98 @@ function strip(m, di, elevNote){
   return `<div><div class="strip" aria-label="7-day model snowfall ${esc(elevNote)}">${cols.join('')}</div><div class="note">Model snowfall at ${esc(elevNote)}; hatched = rain; bottom row = daily high °F.</div></div>`;
 }
 
+
+/* ---- drive planner ---- */
+function busyDay(date){
+  const d = pd(date), dow = d.getDay(), m = d.getMonth(), dd = d.getDate();
+  if (dow === 0 || dow === 6) return 'weekend';
+  if ((m === 11 && dd >= 24) || (m === 0 && dd <= 2)) return 'holiday week';
+  if (dow === 1 && ((m === 0 && dd >= 15 && dd <= 21) || (m === 1 && dd >= 15 && dd <= 21))) return 'holiday';
+  return '';
+}
+const hm = s => { const [h, m] = s.split(':').map(Number); return h * 60 + m; };
+const tmin = isoStr => hm(isoStr.slice(11, 16));
+function clock(min){ min = Math.round(min); const h = Math.floor(((min % 1440) + 1440) % 1440 / 60), m = ((min % 60) + 60) % 60; return `${(h + 11) % 12 + 1}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`; }
+const dur = m => { m = Math.round(m); return m >= 60 ? `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}` : `${m} min`; };
+
+function planTrip(x, kind, di, s){
+  const date = addDays(D.today, di), busy = busyDay(date), why = [];
+  let target;
+  if (kind === 'res') {
+    const first = hm(x.first_chair || '9:00');
+    let buf = 30; why.push(`first chair ~${clock(first)} (typical; check the resort)`);
+    if (busy) { buf += 15; why.push(`+15 min: ${busy} crowds`); }
+    if ((s.fresh || 0) >= 6) { buf += 15; why.push(`+15 min: powder day (${r0(s.fresh)}" new)`); }
+    if (busy && ['crystal', 'stevens', 'whistler'].includes(x.id)) { buf += 10; why.push('+10 min: big lots and shuttles'); }
+    target = first - buf; why.unshift(`${buf} min from parking to the lift line`);
+  } else {
+    const sr = x.sunrise?.[date] ? hm(x.sunrise[date]) : 7 * 60 + 45;
+    target = sr - 15; why.push(`skinning by first light (sunrise ~${clock(sr)})`);
+    if (busy && ['source', 'catherine', 'skyline', 'mazama', 'muir', 'tatoosh', 'table', 'artist'].includes(x.id)) why.push(`${busy}: this trailhead lot fills early`);
+    if (['mazama', 'muir', 'tatoosh'].includes(x.id)) why.push('Longmire–Paradise road has a winter gate schedule; check NPS before you go');
+  }
+  const arriveBy = target;
+  // Snowy roads: TomTom's typical traffic knows nothing about snow, chain-ups or spinouts.
+  const m = x.model; let allowF = 0;
+  if (m) {
+    prep(m);
+    const th = Math.floor(target / 60), ix = range(m, date, Math.max(0, th - 3), date, th);
+    const sn = ix.length ? sum(m, 'snow', ix) : 0;
+    if (sn >= 5) { allowF = 0.3; why.push(`+30% drive time: ~${r0(sn)}" of snow forecast in the 3 h before you arrive`); }
+    else if (sn >= 2) { allowF = 0.15; why.push(`+15% drive time: ~${r0(sn)}" of snow forecast in the 3 h before you arrive`); }
+  }
+  if (!allowF && di === 0) {
+    const rx = (x.passes || []).map(id => D.passes?.[String(id)]).filter(Boolean)
+      .filter(p => p.restrictions.some(r => /traction|chains/i.test(r.text)));
+    if (rx.length) { allowF = 0.1; why.push(`+10% drive time: ${rx[0].name.replace(/\s+(I|US|SR)[-\s]?\d+$/, '')} has traction or chain restrictions`); }
+  }
+  const pts = (x.drives?.[date] || []).map(p => ({dep: tmin(p.depart), min: Math.round(p.minutes * (1 + allowF)), free: p.free})).filter(p => p.min);
+  let leave, drive, src;
+  if (pts.length) {
+    src = 'tomtom';
+    const arr = p => p.dep + p.min;
+    const okp = pts.filter(p => arr(p) <= target);
+    if (!okp.length) { drive = pts[0].min; leave = target - drive; }
+    else {
+      const a = okp[okp.length - 1], b = pts[pts.indexOf(a) + 1];
+      if (!b) { drive = a.min; leave = target - drive; }
+      else { const f = (target - arr(a)) / (arr(b) - arr(a)); leave = a.dep + f * (b.dep - a.dep); drive = a.min + f * (b.min - a.min); }
+    }
+  } else {
+    src = 'static'; drive = (x.drive * 60 + (busy ? 15 : 0)) * (1 + allowF); leave = target - drive;
+  }
+  leave = Math.floor(leave / 5) * 5;
+  const now = new Date(), past = date === iso(now) && leave < now.getHours() * 60 + now.getMinutes();
+  return {date, target: arriveBy, leave, drive, pts, src, why, past, allowF};
+}
+
+function passBlock(x, di){
+  const ps = (x.passes || []).map(id => D.passes?.[String(id)]).filter(Boolean);
+  if (!ps.length) return '';
+  return ps.map(p => {
+    const rx = p.restrictions.map(r => r.text).filter(t => !/^No restrictions/i.test(t));
+    const same = rx.length === 2 && rx[0] === rx[1];
+    const rtxt = !rx.length ? 'No restrictions' : same ? rx[0] : p.restrictions.map(r => `${r.dir}: ${r.text}`).join(' · ');
+    return `<div class="pass"><b><a href="${esc(p.url)}">${esc(p.name)}</a></b> — ${esc(p.road || p.weather || '')}${p.temp != null ? ` ${r0(p.temp)}°F` : ''}<br><span class="${rx.length ? 'rx' : ''}">${esc(rtxt)}</span></div>`;
+  }).join('') + (di > 0 ? '<div class="note">Pass conditions are as of the last refresh, not a forecast for this day.</div>' : '');
+}
+
+function planBlock(x, kind, di, s){
+  if (kind === 'res' && !s.open) return '';
+  const p = planTrip(x, kind, di, s);
+  const where = kind === 'res' ? 'park by' : 'at the trailhead by';
+  const rows = p.pts.length ? `<div class="deps" aria-label="Drive time by departure time">${p.pts.map(q => {
+      const arr = q.dep + q.min, late = arr > p.target, on = Math.abs(q.dep - p.leave) < 15;
+      return `<div class="dep${late ? ' late' : ''}${on ? ' on' : ''}"><span>${clock(q.dep)}</span><span class="dbar"><i style="width:${Math.min(100, q.min / Math.max(...p.pts.map(z => z.min)) * 100)}%"></i></span><span>${dur(q.min)} → ${clock(arr)}</span></div>`;
+    }).join('')}</div><div class="note">Leave at… · predicted drive · arrival. Gold = misses your target. Predictions use typical traffic for this weekday and hour (TomTom); they don't know about crashes, spinouts or chain-ups.</div>`
+    : `<div class="note">No traffic predictions in this snapshot; using a typical ${dur(x.drive * 60)} drive${busyDay(p.date) ? ' + 15 min' : ''}.</div>`;
+  return `<details class="plan"><summary><span>${p.past ? 'Already past' : 'Leave'} <b>${clock(p.leave)}</b></span><span class="note">${where} ${clock(p.target)} · ~${dur(p.drive)} from ${esc(D.origin?.name || 'Seattle')}</span></summary>
+    <ul class="why">${p.why.map(w => `<li>${esc(w)}</li>`).join('')}</ul>
+    ${rows}
+    ${passBlock(x, di)}
+  </details>`;
+}
+
 function renderRes(){
   const di = st.day, date = addDays(D.today, di);
   let list = D.resorts.map(r => ({r, s: scoreResort(r, di)}));
@@ -413,6 +520,7 @@ function renderRes(){
         <div><b>${lifts}</b><span>lifts open</span></div></div>
       ${strip(r.model, di, `mid-mountain (${r0((r.base + r.top) / 2)}')`)}
       <ul class="why">${s.why.map(w => `<li>${esc(w)}</li>`).join('')}</ul>
+      ${planBlock(r, 'res', di, s)}
       ${z ? `<div class="dz">${dangerSq(k ? z.danger[k] : null)}<span>${esc(z.name)} avalanche danger${k ? '' : ' (no forecast this day)'} · <a href="${esc(z.link)}">forecast</a></span></div>` : ''}
       ${rep.next7 != null ? `<div class="note">Resort-reported outlook: ${r0(rep.next7)}" over the next 7 days. ${rep.status ? esc(rep.status) : ''}</div>` : ''}
     </article>`;
@@ -451,6 +559,7 @@ function renderBC(){
         <div class="note">${esc(s.covTxt)}</div></div>
       ${strip(t.model, di, `${r0((t.th + t.top) / 2)}'`)}
       <ul class="why">${s.why.length ? s.why.map(w => `<li>${esc(w)}</li>`).join('') : '<li>No new snow in the last 48 h: expect old, possibly firm or wind-affected snow</li>'}</ul>
+      ${planBlock(t, 'bc', di, s)}
       <details><summary>Route notes</summary><p class="note">${esc(t.notes)}</p></details>
     </article>`;
   }).join('');

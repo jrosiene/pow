@@ -12,16 +12,23 @@ Sources
                                         feed; overrides OnTheSnow, which lags on opening day)
   - Model forecast per location         open-meteo.com
   - Observed snowpack                   NRCS SNOTEL (AWDB REST API)
+  - Mountain pass conditions            wsdot.com real-time service (no key)
+  - Drive times by departure time       TomTom Routing API (free key in ~/.config/pow/tomtom.key;
+                                        skipped when absent)
 """
 import datetime as dt
 import html
 import json
+import os
 import re
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131 Safari/537.36"
 HERE = Path(__file__).resolve().parent
@@ -87,6 +94,35 @@ TOURS = [
          aspects=["N", "NE", "E"], bands=["middle", "upper"], zone="avcan", snotel=None, min_depth=60, drive=4.5,
          notes="Through the Whistler backcountry gate (lift ticket for access). Treat it as the backcountry it is: no patrol, no control work."),
 ]
+
+
+# ---------------------------------------------------------------- driving
+# Everything is routed from one public, generic origin.
+ORIGIN = dict(name="Downtown Seattle", lat=47.6062, lon=-122.3321)
+# Parking lot / trailhead coordinates to route to (approximate).
+PARK = {
+    "alpental": (47.4447, -121.4255), "summit": (47.4243, -121.4153), "stevens": (47.7453, -121.0891),
+    "crystal": (46.9355, -121.4746), "baker": (48.8621, -121.6782), "whitepass": (46.6369, -121.3913),
+    "mission": (47.2924, -120.3998), "whistler": (50.1149, -122.9486), "bluewood": (46.0834, -117.8500),
+    "spokane": (47.9222, -117.1121), "49n": (48.3006, -117.5636),
+    "catherine": (47.3920, -121.3970), "source": (47.4447, -121.4255), "skyline": (47.7453, -121.0891),
+    "jimhill": (47.7453, -121.0891), "table": (48.8570, -121.6870), "artist": (48.8570, -121.6870),
+    "mazama": (46.7856, -121.7351), "muir": (46.7856, -121.7351), "tatoosh": (46.7856, -121.7351),
+    "helens": (46.1336, -122.1747), "diamond": (47.3353, -120.5811), "hurricane": (47.9696, -123.4983),
+    "flute": (50.1149, -122.9486),
+}
+# WSDOT mountain pass ids crossed on the way (Snoqualmie 11, Stevens 10, Crystal-Greenwater 5,
+# White Pass 12, Mt. Baker Hwy 6, Blewett 1).
+PASSES = {
+    "alpental": [11], "summit": [11], "stevens": [10], "crystal": [5], "baker": [6], "whitepass": [12],
+    "mission": [11, 1], "bluewood": [11], "spokane": [11], "49n": [11],
+    "catherine": [11], "source": [11], "skyline": [10], "jimhill": [10], "table": [6], "artist": [6],
+    "diamond": [11, 1],
+}
+# Typical weekend first chair (local time). Approximate; resorts change these through the season.
+FIRST_CHAIR = {"alpental": "9:00", "summit": "9:00", "stevens": "9:00", "crystal": "9:00", "baker": "9:00",
+               "whitepass": "8:45", "mission": "9:00", "whistler": "8:30", "bluewood": "9:00",
+               "spokane": "9:00", "49n": "9:00"}
 
 
 # ---------------------------------------------------------------- helpers
@@ -369,6 +405,101 @@ def snotel(triplets):
     return out
 
 
+def wsdot_passes():
+    """Current WSDOT pass conditions and restrictions, keyed by WSDOT pass id."""
+    d = json.loads(get("https://wsdot.com/travel/real-time/service/api/MountainPass"))
+    out = {}
+    for it in d:
+        mp, c = it.get("mountainPass") or {}, it.get("condition") or {}
+        restr = []
+        for k in ("restrictionOne", "restrictionTwo"):
+            r = c.get(k) or {}
+            if r.get("publicPage"):
+                restr.append(dict(dir=r.get("travelDirectionName", ""), text=" ".join(r["publicPage"].split())))
+        out[str(mp.get("mountainPassId"))] = dict(
+            name=" ".join(str(mp.get("mountainPassName", "")).split()), temp=c.get("temperature"),
+            weather=c.get("weather"), road=(c.get("roadCondition") or "").strip(), advisory=c.get("travelAdvisoryFlag"),
+            restrictions=restr, updated=c.get("displayDate"),
+            url=f"https://wsdot.com/travel/real-time/mountainpasses/{mp.get('friendlyName', '')}")
+    return out
+
+
+def sunrise_local(day, lat, lon):
+    """Approximate local sunrise (datetime, America/Los_Angeles) — NOAA low-precision formula."""
+    import math
+    n = day.timetuple().tm_yday
+    g = 2 * math.pi / 365 * (n - 1)
+    eq = 229.18 * (0.000075 + 0.001868 * math.cos(g) - 0.032077 * math.sin(g) - 0.014615 * math.cos(2 * g) - 0.040849 * math.sin(2 * g))
+    decl = 0.006918 - 0.399912 * math.cos(g) + 0.070257 * math.sin(g) - 0.006758 * math.cos(2 * g) + 0.000907 * math.sin(2 * g)
+    ha = math.degrees(math.acos(math.cos(math.radians(90.833)) / (math.cos(math.radians(lat)) * math.cos(decl)) - math.tan(math.radians(lat)) * math.tan(decl)))
+    utc_min = 720 - 4 * (lon + ha) - eq
+    base = dt.datetime(day.year, day.month, day.day, tzinfo=dt.timezone.utc) + dt.timedelta(minutes=utc_min)
+    return base.astimezone(ZoneInfo(TZ))
+
+
+def tomtom_key():
+    p = Path(os.environ.get("POW_TOMTOM_KEY_FILE", Path.home() / ".config/pow/tomtom.key"))
+    k = os.environ.get("POW_TOMTOM_KEY") or (p.read_text().strip() if p.exists() else "")
+    return k or None
+
+
+def tomtom_drives(dests, days):
+    """Predicted drive minutes from ORIGIN for a few departure times around each target.
+
+    dests: list of (id, lat, lon, target_fn, static_hours) where target_fn(day) gives the
+    local arrival target. For future departures TomTom uses historical traffic for that
+    weekday and hour; departures within the next hour include live traffic.
+    Returns {id: {date: [{"depart": iso, "minutes": m, "free": m0}, ...]}}.
+    """
+    key = tomtom_key()
+    if not key:
+        raise RuntimeError("no TomTom key (put one in ~/.config/pow/tomtom.key)")
+    tz = ZoneInfo(TZ)
+    now = dt.datetime.now(tz)
+    jobs = []
+    for did, lat, lon, target_fn, hours in dests:
+        for day in days:
+            target = target_fn(day)
+            t0 = target - dt.timedelta(hours=hours)
+            t0 = t0.replace(minute=(t0.minute // 15) * 15, second=0, microsecond=0)
+            for k in range(-4, 3):
+                dep = t0 + dt.timedelta(minutes=30 * k)
+                if dep > now + dt.timedelta(minutes=5):
+                    jobs.append((did, day.isoformat(), dep, lat, lon))
+
+    def one(job):
+        did, day, dep, lat, lon = job
+        url = (f"https://api.tomtom.com/routing/1/calculateRoute/{ORIGIN['lat']},{ORIGIN['lon']}:{lat},{lon}/json?"
+               + urllib.parse.urlencode(dict(key=key, departAt=dep.isoformat(timespec="seconds"), traffic="true",
+                                             routeType="fastest", travelMode="car", computeTravelTimeFor="all")))
+        for attempt in range(3):
+            try:
+                sm = json.loads(get(url, timeout=30))["routes"][0]["summary"]
+                return did, day, dict(depart=dep.isoformat(timespec="minutes"),
+                                      minutes=round(sm["travelTimeInSeconds"] / 60),
+                                      free=round(sm.get("noTrafficTravelTimeInSeconds", sm["travelTimeInSeconds"]) / 60),
+                                      km=round(sm["lengthInMeters"] / 1000))
+            except urllib.error.HTTPError as e:
+                if e.code in (403, 401):
+                    raise
+                time.sleep(1.5 * (attempt + 1))
+            except Exception:
+                time.sleep(1.5 * (attempt + 1))
+        return did, day, None
+
+    out = {}
+    with ThreadPoolExecutor(4) as ex:   # free tier allows ~5 requests/second
+        for did, day, r in ex.map(one, jobs):
+            if r:
+                out.setdefault(did, {}).setdefault(day, []).append(r)
+    for v in out.values():
+        for lst in v.values():
+            lst.sort(key=lambda x: x["depart"])
+    if jobs and not out:
+        raise RuntimeError("TomTom returned no routes")
+    return out
+
+
 # ---------------------------------------------------------------- main
 def main():
     status = {}
@@ -382,6 +513,7 @@ def main():
         f_ots = ex.submit(safe, "onthesnow_wa", ots_wa, status)
         f_wb = ex.submit(safe, "onthesnow_whistler", ots_whistler, status)
         f_ss = ex.submit(safe, "summit_feed", summit_feed, status)
+        f_wp = ex.submit(safe, "wsdot_passes", wsdot_passes, status)
         trip = sorted({t["snotel"] for t in TOURS if t["snotel"]})
         f_sn = ex.submit(safe, "snotel", lambda: snotel(trip), status)
         pts = [(r["lat"], r["lon"], (r["base"] + r["top"]) / 2) for r in RESORTS] + \
@@ -421,12 +553,46 @@ def main():
         res.append(r)
     data["resorts"] = res
 
+    # ---- driving: arrival targets are first chair minus 45 min (resorts) or sunrise (tours);
+    # the page refines the buffer (weekend, powder day) and picks the leave-by time.
+    tz = ZoneInfo(TZ)
+    days = [dt.date.today() + dt.timedelta(days=i) for i in range(6)]
+
+    def at(day, hhmm):
+        h, m = map(int, hhmm.split(":"))
+        return dt.datetime(day.year, day.month, day.day, h, m, tzinfo=tz)
+    dests = []
+    for r in RESORTS:
+        la, lo = PARK[r["id"]]
+        first = FIRST_CHAIR.get(r["id"], "9:00")
+        dests.append((r["id"], la, lo, lambda d, f=first: at(d, f) - dt.timedelta(minutes=45), r["drive"]))
+    for t in TOURS:
+        la, lo = PARK[t["id"]]
+        dests.append((t["id"], la, lo, lambda d, la=la, lo=lo: sunrise_local(d, la, lo), t["drive"]))
+    if tomtom_key():
+        drives = safe("tomtom", lambda: tomtom_drives(dests, days), status) or {}
+    else:
+        drives = {}
+        status["tomtom"] = "not configured (no key in ~/.config/pow/tomtom.key)"
+    data["origin"] = ORIGIN
+    data["passes"] = f_wp.result() or {}
+    for r in res:
+        r["park"] = PARK[r["id"]]
+        r["passes"] = PASSES.get(r["id"], [])
+        r["first_chair"] = FIRST_CHAIR.get(r["id"], "9:00")
+        r["drives"] = drives.get(r["id"])
+
     tours = []
     for j, t in enumerate(TOURS):
         t = dict(t)
         k = len(RESORTS) + j
         t["model"] = om[k] if k < len(om) else None
         t["snotel_data"] = sn.get(t["snotel"]) if t["snotel"] else None
+        la, lo = PARK[t["id"]]
+        t["park"] = [la, lo]
+        t["passes"] = PASSES.get(t["id"], [])
+        t["sunrise"] = {d.isoformat(): sunrise_local(d, la, lo).strftime("%H:%M") for d in days}
+        t["drives"] = drives.get(t["id"])
         tours.append(t)
     data["tours"] = tours
 
