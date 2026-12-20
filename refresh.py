@@ -8,6 +8,8 @@ Sources
   - NWAC mountain weather forecast      nwac.us/weather/forecast (HTML tables)
   - Avalanche Canada (Whistler)         api.avalanche.ca
   - Resort snow reports                 onthesnow.com (WA table + Whistler page)
+  - Summit at Snoqualmie + Alpental     summitatsnoqualmie.com/api/reportpal (resort's own
+                                        feed; overrides OnTheSnow, which lags on opening day)
   - Model forecast per location         open-meteo.com
   - Observed snowpack                   NRCS SNOTEL (AWDB REST API)
 """
@@ -254,6 +256,43 @@ def ots_wa():
     return out
 
 
+def summit_feed():
+    """The Summit at Snoqualmie's own report feed (covers Alpental too).
+
+    OnTheSnow's statewide table lags the resort by hours to days (e.g. it still said
+    "Opening date to come" with 0" new on Summit's opening day), so for these two areas
+    this feed's lifts, trails and snow numbers take precedence.
+    """
+    d = json.loads(get("https://www.summitatsnoqualmie.com/api/reportpal?resortName=ss&useReportPal=true"))
+    areas = {a["name"]: a for a in d["facilities"]["areas"]["area"]}
+    locs = {l["name"]: l for l in d["currentConditions"]["resortLocations"]["location"]}
+
+    def items(names, kind, key):
+        return [x for n in names for x in (((areas.get(n) or {}).get(kind) or {}).get(key) or [])]
+
+    def inch(loc, k):
+        v = ((locs.get(loc) or {}).get(k) or {}).get("inches")
+        return num(v) if v not in (None, "") else None
+
+    out = {}
+    for rid, names, loc in [("summit", ["Summit West", "Summit Central", "Summit East"], "Summit West"),
+                            ("alpental", ["Alpental"], "Alpental")]:
+        lifts = items(names, "lifts", "lift")
+        trails = items(names, "trails", "trail")
+        lo = sum(str(x.get("status", "")).lower() == "open" for x in lifts)
+        rep = {"source": "summitatsnoqualmie.com", "updated": d.get("updated"),
+               "lifts_open": lo, "lifts_total": len(lifts),
+               "runs_open": sum(str(x.get("status", "")).lower() == "open" for x in trails),
+               "runs_total": len(trails)}
+        n24, n48, base = inch(loc, "snow24Hours"), inch(loc, "snow48Hours"), inch(loc, "base")
+        if n24 is not None: rep["new24"] = n24
+        if n48 is not None: rep["last2"] = n48
+        if base is not None: rep["depth"] = f'{base:g}"'
+        if lo: rep["status"] = f"Open · {lo} of {len(lifts)} lifts"
+        out[rid] = rep
+    return out
+
+
 def ots_whistler():
     s = get("https://www.onthesnow.com/british-columbia/whistler-blackcomb/skireport")
     t = re.sub(r"(\s*\|\s*)+", " | ", html.unescape(re.sub(r"<[^>]+>", " | ", re.sub(r"<(script|style).*?</\1>", " ", s, flags=re.S))))
@@ -342,6 +381,7 @@ def main():
         f_ac = ex.submit(safe, "avalanche_canada", avcan, status)
         f_ots = ex.submit(safe, "onthesnow_wa", ots_wa, status)
         f_wb = ex.submit(safe, "onthesnow_whistler", ots_whistler, status)
+        f_ss = ex.submit(safe, "summit_feed", summit_feed, status)
         trip = sorted({t["snotel"] for t in TOURS if t["snotel"]})
         f_sn = ex.submit(safe, "snotel", lambda: snotel(trip), status)
         pts = [(r["lat"], r["lon"], (r["base"] + r["top"]) / 2) for r in RESORTS] + \
@@ -354,6 +394,7 @@ def main():
     data["zones"] = zones
     data["nwac_wx"] = f_wx.result()
     ots = f_ots.result() or {}
+    ss = f_ss.result() or {}
     om = f_om.result() or []
     sn = f_sn.result() or {}
 
@@ -362,6 +403,20 @@ def main():
         r = dict(r)
         r["pass"] = r.pop("pass_")
         r["report"] = (f_wb.result() if r["id"] == "whistler" else ots.get(r["ots"])) or None
+        if r["id"] in ss:
+            # Resort's own feed wins on lifts, trails, new snow, base and status; OnTheSnow
+            # still supplies its forecast and daily history. Keep OnTheSnow's "Opens <date>"
+            # text when the resort feed shows nothing open.
+            rep = dict(r["report"] or {})
+            o = ss[r["id"]]
+            if not o["lifts_open"]:
+                o = {k: v for k, v in o.items() if k != "status"}
+            rep.update(o)
+            if "last2" in o:
+                rep["last3"] = max(rep.get("last3") or 0, o["last2"])
+            if "new24" in o and rep.get("reported"):
+                rep["reported"] = [dict(x, inches=o["new24"]) if "24" in x["day"] else x for x in rep["reported"]]
+            r["report"] = rep
         r["model"] = om[i] if i < len(om) else None
         res.append(r)
     data["resorts"] = res
