@@ -1,0 +1,9 @@
+[Unit]
+Description=Log WSDOT travel times every 15 minutes, every day
+
+[Timer]
+OnCalendar=*:00/15
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,8 @@
+[Unit]
+Description=Log WSDOT travel times for pow.jrlab.org traffic patterns
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/Projects/pow/traffic_log.py

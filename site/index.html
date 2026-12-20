@@ -193,7 +193,7 @@ footer h3{color:var(--ink);font-size:20px;margin:0 0 8px}
       <a href="https://open-meteo.com/">Open-Meteo model forecast</a>
       <a href="https://www.nrcs.usda.gov/wps/portal/wcc/home/">NRCS SNOTEL</a>
     </div>
-    <p>Data is a snapshot collected by <code>refresh.py</code>; the time is at the top of the page. Resort score = new snow before first chair ×3 + 3-day storm total ×0.7 + snow during the day ×1.5, then scaled down for warm/heavy snow, rain and lift-closing wind. Tour score uses the same pow math at tour elevation, times SNOTEL-based coverage, times an avalanche screen (danger rating against the tour's terrain class, a simplified version of the Avaluator / ATES approach). Leave-by times: target arrival is first chair minus a lift-line buffer (30 min, more on weekends, holidays and powder days) or first light for tours, and the drive comes from TomTom's typical-traffic prediction for that weekday and departure time from downtown Seattle. Tour stats, terrain classes and drive times are approximate; check a guidebook and a current map.</p>
+    <p>Data is a snapshot collected by <code>refresh.py</code>; the time is at the top of the page. Resort score = new snow before first chair ×3 + 3-day storm total ×0.7 + snow during the day ×1.5, then scaled down for warm/heavy snow, rain and lift-closing wind. Tour score uses the same pow math at tour elevation, times SNOTEL-based coverage, times an avalanche screen (danger rating against the tour's terrain class, a simplified version of the Avaluator / ATES approach). Leave-by times: target arrival is first chair minus a lift-line buffer (30 min, more on weekends, holidays and powder days) or first light for tours, and the drive comes from TomTom's typical-traffic prediction for that weekday and departure time from downtown Seattle, raised where WSDOT travel times logged every 15 minutes (I-90, I-5 and SR 167 segments) show more delay at that weekday and hour. Tour stats, terrain classes and drive times are approximate; check a guidebook and a current map.</p>
     <p id="status"></p>
   </div>
 </footer>
@@ -442,7 +442,15 @@ function planTrip(x, kind, di, s){
       .filter(p => p.restrictions.some(r => /traction|chains/i.test(r.text)));
     if (rx.length) { allowF = 0.1; why.push(`+10% drive time: ${rx[0].name.replace(/\s+(I|US|SR)[-\s]?\d+$/, '')} has traction or chain restrictions`); }
   }
-  const pts = (x.drives?.[date] || []).map(p => ({dep: tmin(p.depart), min: Math.round(p.minutes * (1 + allowF)), free: p.free})).filter(p => p.min);
+  // Drive = free-flow + the larger of TomTom's typical delay and the delay learned from our
+  // WSDOT log for this weekday and hour; then the snow allowance on top.
+  let learnedMax = 0, learnedSrc = null, learnedN = 0;
+  const pts = (x.drives?.[date] || []).filter(p => p.minutes).map(p => {
+    const free = p.free || p.minutes, tt = Math.max(0, p.minutes - free), ld = p.learned?.delay ?? null;
+    if (ld != null && ld > tt && ld - tt > learnedMax) { learnedMax = ld - tt; learnedSrc = p.learned.src; learnedN = p.learned.n; }
+    return {dep: tmin(p.depart), min: Math.round((free + Math.max(tt, ld ?? 0)) * (1 + allowF)), free, learned: ld != null};
+  });
+  if (learnedMax >= 3) why.push(`up to +${r0(learnedMax)} min from ${learnedSrc === 'observed' ? `logged WSDOT traffic on ${DAYN[pd(date).getDay()]}s at this hour (${learnedN} readings)` : "WSDOT's typical travel times at this hour"}`);
   let leave, drive, src;
   if (pts.length) {
     src = 'tomtom';
@@ -480,7 +488,7 @@ function planBlock(x, kind, di, s){
   const rows = p.pts.length ? `<div class="deps" aria-label="Drive time by departure time">${p.pts.map(q => {
       const arr = q.dep + q.min, late = arr > p.target, on = Math.abs(q.dep - p.leave) < 15;
       return `<div class="dep${late ? ' late' : ''}${on ? ' on' : ''}"><span>${clock(q.dep)}</span><span class="dbar"><i style="width:${Math.min(100, q.min / Math.max(...p.pts.map(z => z.min)) * 100)}%"></i></span><span>${dur(q.min)} → ${clock(arr)}</span></div>`;
-    }).join('')}</div><div class="note">Leave at… · predicted drive · arrival. Gold = misses your target. Predictions use typical traffic for this weekday and hour (TomTom); they don't know about crashes, spinouts or chain-ups.</div>`
+    }).join('')}</div><div class="note">Leave at… · predicted drive · arrival. Gold = misses your target. Drive times combine TomTom's typical traffic for this weekday and hour with ${p.pts.some(q => q.learned) ? 'delays learned from WSDOT travel times logged every 15 minutes' : `WSDOT history once enough is logged (${D.traffic_log?.days ?? 0} days so far)`}; neither knows about crashes, spinouts or chain-ups.</div>`
     : `<div class="note">No traffic predictions in this snapshot; using a typical ${dur(x.drive * 60)} drive${busyDay(p.date) ? ' + 15 min' : ''}.</div>`;
   return `<details class="plan"><summary><span>${p.past ? 'Already past' : 'Leave'} <b>${clock(p.leave)}</b></span><span class="note">${where} ${clock(p.target)} · ~${dur(p.drive)} from ${esc(D.origin?.name || 'Seattle')}</span></summary>
     <ul class="why">${p.why.map(w => `<li>${esc(w)}</li>`).join('')}</ul>

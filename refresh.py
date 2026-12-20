@@ -125,6 +125,27 @@ FIRST_CHAIR = {"alpental": "9:00", "summit": "9:00", "stevens": "9:00", "crystal
                "spokane": "9:00", "49n": "9:00"}
 
 
+# WSDOT travel-time segments on each outbound route: (segment id, minutes after leaving
+# downtown when you reach it, share of the segment's delay that applies). traffic_log.py
+# records these every 15 min; unlisted roads (US 2 past Everett, SR 410, ferries) aren't covered.
+_I90_PASS = [(74, 0, 1.0), (114, 30, 0.35)]   # only the west ~third of North Bend-Ellensburg
+_I90_EAST = [(74, 0, 1.0), (114, 30, 1.0)]
+_NORTH = [(4, 0, 1.0)]
+_NORTH_FAR = [(4, 0, 1.0), (267, 30, 1.0)]
+_CRYSTAL = [(33, 0, 1.0), (70, 15, 1.0)]
+_SOUTH = [(20, 0, 1.0), (382, 22, 1.0), (313, 32, 1.0)]
+_RAINIER = [(20, 0, 1.0), (382, 22, 1.0)]
+ROUTE_SEGMENTS = {
+    "alpental": _I90_PASS, "summit": _I90_PASS, "catherine": _I90_PASS, "source": _I90_PASS,
+    "mission": _I90_EAST, "bluewood": _I90_EAST, "spokane": _I90_EAST, "49n": _I90_EAST, "diamond": _I90_EAST,
+    "stevens": _NORTH, "skyline": _NORTH, "jimhill": _NORTH,
+    "baker": _NORTH_FAR, "table": _NORTH_FAR, "artist": _NORTH_FAR, "whistler": _NORTH_FAR, "flute": _NORTH_FAR,
+    "crystal": _CRYSTAL, "whitepass": _SOUTH, "helens": _SOUTH,
+    "mazama": _RAINIER, "muir": _RAINIER, "tatoosh": _RAINIER, "hurricane": [],
+}
+TRAFFIC_LOG = Path(os.environ.get("POW_TRAFFIC_LOG", Path.home() / ".local/share/pow/wsdot_travel_times.csv"))
+
+
 # ---------------------------------------------------------------- helpers
 def get(url, timeout=40, binary=False):
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
@@ -500,6 +521,90 @@ def tomtom_drives(dests, days):
     return out
 
 
+def traffic_profile(weeks=12):
+    """Day-of-week x 15-min profiles from traffic_log.py's CSV.
+
+    Returns (lookup, info). lookup(seg, local_datetime) -> (delay_minutes, source, n) or None.
+    Prefers our own observed readings for that weekday and time (+/-15 min, >=3 samples);
+    otherwise WSDOT's own time-of-day average from the log. Delay is measured against the
+    segment's free-flow time (10th percentile of everything logged), and is only offered once
+    a segment has a full day of history so that baseline includes the quiet overnight hours.
+    """
+    import csv
+    import statistics
+    if not TRAFFIC_LOG.exists():
+        return None, {"samples": 0}
+    tz = ZoneInfo(TZ)
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(weeks=weeks)
+    obs, avg, allv, span = {}, {}, {}, {}
+    n = 0
+    with TRAFFIC_LOG.open() as f:
+        for row in csv.DictReader(f):
+            try:
+                t = dt.datetime.fromisoformat(row["utc"].replace("Z", "+00:00"))
+                seg, cur = int(row["segment"]), float(row["current"])
+            except (ValueError, KeyError):
+                continue
+            if t < cutoff:
+                continue
+            n += 1
+            lt = t.astimezone(tz)
+            slot = (lt.hour * 60 + lt.minute) // 15
+            obs.setdefault((seg, lt.weekday(), slot), []).append(cur)
+            allv.setdefault(seg, []).append(cur)
+            if row.get("average"):
+                a = float(row["average"])
+                avg.setdefault((seg, slot), []).append(a)
+                allv[seg].append(a)
+            lo, hi = span.get(seg, (t, t))
+            span[seg] = (min(lo, t), max(hi, t))
+    base = {}
+    for seg, vals in allv.items():
+        lo, hi = span[seg]
+        if hi - lo >= dt.timedelta(hours=22):
+            vals = sorted(vals)
+            base[seg] = vals[max(0, int(len(vals) * 0.1) - 1)]
+
+    def near(d, key_fn, slot):
+        vals = []
+        for sl in (slot - 1, slot, slot + 1):
+            vals += d.get(key_fn(sl % 96), [])
+        return vals
+
+    def lookup(seg, when):
+        if seg not in base:
+            return None
+        lt = when.astimezone(tz)
+        slot = (lt.hour * 60 + lt.minute) // 15
+        o = near(obs, lambda sl: (seg, lt.weekday(), sl), slot)
+        if len(o) >= 3:
+            return max(0.0, statistics.median(o) - base[seg]), "observed", len(o)
+        a = near(avg, lambda sl: (seg, sl), slot)
+        if a:
+            return max(0.0, statistics.median(a) - base[seg]), "wsdot-average", len(a)
+        return None
+
+    days = (max(h for _, h in span.values()) - min(l for l, _ in span.values())).total_seconds() / 86400 if span else 0
+    return lookup, {"samples": n, "days": round(days, 1), "segments_ready": len(base)}
+
+
+def learned_delay(lookup, dest, depart):
+    """Sum of logged WSDOT delays along dest's covered segments for a departure time."""
+    segs = ROUTE_SEGMENTS.get(dest) or []
+    if not lookup or not segs:
+        return None
+    total, srcs, nmin = 0.0, set(), None
+    for seg, off, frac in segs:
+        r = lookup(seg, depart + dt.timedelta(minutes=off))
+        if r is None:
+            return None
+        d, src, n = r
+        total += frac * d
+        srcs.add(src)
+        nmin = n if nmin is None else min(nmin, n)
+    return dict(delay=round(total), src="observed" if srcs == {"observed"} else "wsdot-average", n=nmin)
+
+
 # ---------------------------------------------------------------- main
 def main():
     status = {}
@@ -574,6 +679,14 @@ def main():
     else:
         drives = {}
         status["tomtom"] = "not configured (no key in ~/.config/pow/tomtom.key)"
+    lookup, tinfo = traffic_profile()
+    data["traffic_log"] = tinfo
+    for did, per_day in drives.items():
+        for lst in per_day.values():
+            for p_ in lst:
+                ld = learned_delay(lookup, did, dt.datetime.fromisoformat(p_["depart"]))
+                if ld:
+                    p_["learned"] = ld
     data["origin"] = ORIGIN
     data["passes"] = f_wp.result() or {}
     for r in res:
