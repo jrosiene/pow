@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh pow.jrlab.org snow data and push
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/Projects/pow/update.sh

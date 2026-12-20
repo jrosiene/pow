@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily pow.jrlab.org data refresh
+
+[Timer]
+OnCalendar=*-*-* 05:30
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target
