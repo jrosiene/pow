@@ -9,7 +9,7 @@ Sources
   - Avalanche Canada (Whistler)         api.avalanche.ca
   - Resort snow reports                 onthesnow.com (WA table + Whistler page)
   - Summit at Snoqualmie + Alpental     summitatsnoqualmie.com/api/reportpal (resort's own
-                                        feed; overrides OnTheSnow, which lags on opening day)
+                                        feed for snow, and midday lift counts; see merge_summit)
   - Model forecast per location         open-meteo.com
   - Observed snowpack                   NRCS SNOTEL (AWDB REST API)
   - Mountain pass conditions            wsdot.com real-time service (no key)
@@ -318,7 +318,8 @@ def summit_feed():
 
     OnTheSnow's statewide table lags the resort by hours to days (e.g. it still said
     "Opening date to come" with 0" new on Summit's opening day), so for these two areas
-    this feed's lifts, trails and snow numbers take precedence.
+    this feed's snow numbers take precedence. Its lift and trail statuses mean "running right
+    now" (everything reads Closed overnight), so merge_summit() decides when to use them.
     """
     d = json.loads(get("https://www.summitatsnoqualmie.com/api/reportpal?resortName=ss&useReportPal=true"))
     areas = {a["name"]: a for a in d["facilities"]["areas"]["area"]}
@@ -340,14 +341,54 @@ def summit_feed():
         rep = {"source": "summitatsnoqualmie.com", "updated": d.get("updated"),
                "lifts_open": lo, "lifts_total": len(lifts),
                "runs_open": sum(str(x.get("status", "")).lower() == "open" for x in trails),
-               "runs_total": len(trails)}
+               "runs_total": len(trails),
+               "lifts_scheduled": sum(bool(x.get("openTime")) for x in lifts)}
         n24, n48, base = inch(loc, "snow24Hours"), inch(loc, "snow48Hours"), inch(loc, "base")
         if n24 is not None: rep["new24"] = n24
         if n48 is not None: rep["last2"] = n48
         if base is not None: rep["depth"] = f'{base:g}"'
-        if lo: rep["status"] = f"Open · {lo} of {len(lifts)} lifts"
         out[rid] = rep
     return out
+
+
+def feed_is_daytime(updated, now=None):
+    """True if the resort feed was updated today between 9:30 AM and 3 PM Pacific,
+    when all of the day's lifts should be running (Alpental's upper lifts stop at 3)."""
+    tz = ZoneInfo(TZ)
+    try:
+        u = dt.datetime.fromisoformat((updated or "").replace("Z", "+00:00")).astimezone(tz)
+    except ValueError:
+        return False
+    now = (now or dt.datetime.now(tz)).astimezone(tz)
+    return u.date() == now.date() and dt.time(9, 30) <= u.time() <= dt.time(15, 0)
+
+
+def merge_summit(ots_rep, feed, now=None):
+    """Combine OnTheSnow's row with the resort's own feed for Summit or Alpental.
+
+    Snow and base come from the feed; forecast and daily history from OnTheSnow.
+    Lift and run counts: the feed if updated midday, else OnTheSnow's daily count, else
+    whatever the feed shows running, else the lifts with hours posted in the feed.
+    """
+    rep, o = dict(ots_rep or {}), dict(feed)
+    scheduled = o.pop("lifts_scheduled", 0)
+    daytime = feed_is_daytime(o.get("updated"), now)
+    # "Opens Dec 26" or "Closed" from OnTheSnow outranks posted hours, which may be listed early.
+    not_in_season = re.search(r"\bOpens \w{3} \d|\bClosed\b", rep.get("status") or "")
+    if not daytime and rep.get("lifts_open"):
+        for k in ("lifts_open", "lifts_total", "runs_open", "runs_total"):
+            o.pop(k, None)
+    elif o["lifts_open"]:
+        o["status"] = f"Open · {o['lifts_open']} of {o['lifts_total']} lifts"
+    elif not daytime and scheduled and not not_in_season:
+        o["lifts_open"] = scheduled
+        o["status"] = f"Scheduled · {scheduled} of {o['lifts_total']} lifts"
+    rep.update(o)
+    if "last2" in o:
+        rep["last3"] = max(rep.get("last3") or 0, o["last2"])
+    if "new24" in o and rep.get("reported"):
+        rep["reported"] = [dict(x, inches=o["new24"]) if "24" in x["day"] else x for x in rep["reported"]]
+    return rep
 
 
 def ots_whistler():
@@ -641,19 +682,7 @@ def main():
         r["pass"] = r.pop("pass_")
         r["report"] = (f_wb.result() if r["id"] == "whistler" else ots.get(r["ots"])) or None
         if r["id"] in ss:
-            # Resort's own feed wins on lifts, trails, new snow, base and status; OnTheSnow
-            # still supplies its forecast and daily history. Keep OnTheSnow's "Opens <date>"
-            # text when the resort feed shows nothing open.
-            rep = dict(r["report"] or {})
-            o = ss[r["id"]]
-            if not o["lifts_open"]:
-                o = {k: v for k, v in o.items() if k != "status"}
-            rep.update(o)
-            if "last2" in o:
-                rep["last3"] = max(rep.get("last3") or 0, o["last2"])
-            if "new24" in o and rep.get("reported"):
-                rep["reported"] = [dict(x, inches=o["new24"]) if "24" in x["day"] else x for x in rep["reported"]]
-            r["report"] = rep
+            r["report"] = merge_summit(r["report"], ss[r["id"]])
         r["model"] = om[i] if i < len(om) else None
         res.append(r)
     data["resorts"] = res

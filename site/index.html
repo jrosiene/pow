@@ -288,7 +288,7 @@ function scoreResort(r, di){
   const base = fresh * 3 + storm * 0.7 + daySnow * 1.5;
   let score = Math.min(100, Math.round(base * dm * rm * wm * bb));
   const open = openOn(r, date);
-  if (!open) why.unshift(rep.status && /Opens/.test(rep.status) ? rep.status.replace(r.name, '').replace(/·.*$/,'').trim() : 'Not open yet');
+  if (!open) why.unshift(rep.status && /Opens/.test(rep.status) ? rep.status.replace(r.name, '').replace(/·.*$/,'').trim() : 'Closed');
   return {score, fresh, storm, daySnow, gust, temp, rain, fl, open, why};
 }
 
@@ -511,7 +511,7 @@ function renderRes(){
   } else { $('headline').textContent = 'Nothing open within your filters'; $('subline').textContent = 'Widen the drive time or pass filter.'; }
   const mx = Math.max(30, ...list.map(x => x.s.score));
   $('rank').innerHTML = list.map(({r,s}) => `<button class="row${s.open ? '' : ' off'}" data-go="c-${esc(r.id)}">
-    <span class="nm">${esc(r.name)}<small>${r.drive}h drive${r.pass ? ' · ' + esc(r.pass) : ''}${s.open ? '' : ' · not open'}</small></span>
+    <span class="nm">${esc(r.name)}<small>${r.drive}h drive${r.pass ? ' · ' + esc(r.pass) : ''}${s.open ? '' : ' · closed'}</small></span>
     <span class="track"><span class="fill${s.open ? '' : ' no'}" style="width:${Math.max(2, s.score / mx * 100)}%"></span><em>${s.fresh >= 0.5 ? r0(s.fresh) + '" new' : 'no new snow'} · ${r0(s.storm)}" 3-day · ${r0(s.temp)}°F${s.gust > 35 ? ' · gusty' : ''}</em></span>
     <span class="sc">${s.score}</span></button>`).join('');
   $('cards').innerHTML = list.map(({r,s}) => {
